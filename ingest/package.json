@@ -9,7 +9,8 @@
     "ingest": "node src/ingest.mjs",
     "ingest:dry": "node src/ingest.mjs --dry-run",
     "backfill": "node src/backfill.mjs",
-    "backfill:dry": "node src/backfill.mjs --dry-run"
+    "backfill:dry": "node src/backfill.mjs --dry-run",
+    "discover": "node src/discover-common.mjs"
   },
   "dependencies": {
     "firebase-admin": "^13.0.0"

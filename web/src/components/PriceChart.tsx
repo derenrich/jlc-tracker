@@ -6,12 +6,18 @@ export interface ChartPoint {
   v: number;
 }
 
+export interface ChartMarker {
+  d: string; // YYYY-MM-DD
+  label: string;
+}
+
 interface Props {
   points: ChartPoint[];
   format: (v: number) => string;
   // Optional tighter formatter for y-axis labels (e.g. 800M); the hover
   // readout keeps the full-precision `format`.
   axisFormat?: (v: number) => string;
+  markers?: ChartMarker[];
 }
 
 const HEIGHT = 240;
@@ -27,7 +33,7 @@ const shortDate = (d: string) =>
     timeZone: 'UTC',
   });
 
-export default function PriceChart({ points, format, axisFormat = format }: Props) {
+export default function PriceChart({ points, format, axisFormat = format, markers = [] }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [hover, setHover] = useState<number | null>(null);
@@ -52,10 +58,16 @@ export default function PriceChart({ points, format, axisFormat = format }: Prop
   const v0 = vTicks[0];
   const v1 = vTicks[vTicks.length - 1];
 
+  const visibleMarkers = markers.filter((m) => {
+    const ms = dateMs(m.d);
+    return ms >= t0 && ms <= t1;
+  });
+  const padTop = visibleMarkers.length > 0 ? 22 : PAD.top;
+
   const innerW = Math.max(width - PAD.left - PAD.right, 1);
-  const innerH = HEIGHT - PAD.top - PAD.bottom;
+  const innerH = HEIGHT - padTop - PAD.bottom;
   const x = (d: string) => PAD.left + ((dateMs(d) - t0) / (t1 - t0)) * innerW;
-  const y = (v: number) => PAD.top + (1 - (v - v0) / (v1 - v0 || 1)) * innerH;
+  const y = (v: number) => padTop + (1 - (v - v0) / (v1 - v0 || 1)) * innerH;
 
   // Step-after path: a price holds until the next observation.
   let path = `M ${x(points[0].d)} ${y(points[0].v)}`;
@@ -107,17 +119,31 @@ export default function PriceChart({ points, format, axisFormat = format }: Prop
               })}
             </text>
           ))}
+          {visibleMarkers.map((m) => {
+            const mx = x(m.d);
+            const frac = (mx - PAD.left) / innerW;
+            const anchor = frac > 0.8 ? 'end' : frac < 0.2 ? 'start' : 'middle';
+            const lx = anchor === 'end' ? mx - 3 : anchor === 'start' ? mx + 3 : mx;
+            return (
+              <g key={`${m.d}-${m.label}`}>
+                <line className="chart-marker" x1={mx} x2={mx} y1={padTop} y2={HEIGHT - PAD.bottom} />
+                <text className="chart-marker-label" x={lx} y={padTop - 6} textAnchor={anchor}>
+                  {m.label}
+                </text>
+              </g>
+            );
+          })}
           <path className="chart-line" d={path} fill="none" />
           {h && (
             <g>
-              <line className="chart-cursor" x1={x(h.d)} x2={x(h.d)} y1={PAD.top} y2={HEIGHT - PAD.bottom} />
+              <line className="chart-cursor" x1={x(h.d)} x2={x(h.d)} y1={padTop} y2={HEIGHT - PAD.bottom} />
               <circle className="chart-dot" cx={x(h.d)} cy={y(h.v)} r={3} />
             </g>
           )}
         </svg>
       )}
       <div className="chart-readout">
-        {h ? `${shortDate(h.d)} — ${format(h.v)}` : ' '}
+        {h ? `${shortDate(h.d)} — ${format(h.v)}` : '\u00a0'}
       </div>
     </div>
   );

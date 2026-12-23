@@ -337,6 +337,18 @@ td.num {
   stroke-dasharray: 3 3;
 }
 
+.chart-marker {
+  stroke: var(--muted);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+  opacity: 0.75;
+}
+
+.chart-marker-label {
+  fill: var(--muted);
+  font-size: 10px;
+}
+
 .chart-dot {
   fill: var(--accent);
 }

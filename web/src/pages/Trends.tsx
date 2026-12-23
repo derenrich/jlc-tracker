@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import PriceChart, { ChartPoint } from '../components/PriceChart';
+import PriceChart, { ChartMarker, ChartPoint } from '../components/PriceChart';
 import SearchBox from '../components/SearchBox';
 import { getIndexSeries, IndexPoint } from '../lib/data';
 import { compact, count, usd } from '../lib/format';
@@ -12,6 +12,10 @@ const METRICS = [
   { key: 'median', label: 'Median price', pick: (p: IndexPoint) => p.m, format: usd, axisFormat: usd },
   { key: 'stock', label: 'Total stock', pick: (p: IndexPoint) => p.s, format: count, axisFormat: compact },
 ] as const;
+
+const MARKERS: ChartMarker[] = [
+  { d: '2026-12-23', label: '+300 common parts' },
+];
 
 export default function Trends() {
   const [series, setSeries] = useState<IndexPoint[]>([]);
@@ -108,7 +112,12 @@ export default function Trends() {
                   ))}
                 </div>
               </div>
-              <PriceChart points={points} format={metric.format} axisFormat={metric.axisFormat} />
+              <PriceChart
+                points={points}
+                format={metric.format}
+                axisFormat={metric.axisFormat}
+                markers={MARKERS}
+              />
             </section>
             <p className="fineprint">
               Recomputed daily from the full snapshot archive. Median price is across all

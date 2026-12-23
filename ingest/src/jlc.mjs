@@ -37,7 +37,7 @@ export const DEFAULT_QUERY = {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function fetchPage(query, currentPage, pageSize, { retries = 5 } = {}) {
+export async function fetchPage(query, currentPage, pageSize, { retries = 5 } = {}) {
   for (let attempt = 1; ; attempt++) {
     try {
       const res = await fetch(API_URL, {
