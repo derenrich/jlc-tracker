@@ -1,0 +1,28 @@
+name: r2 full-catalog collect
+
+on:
+  schedule:
+    # 06:47 UTC daily — 47 minutes after CDFER's 06:00 UTC sqlite rebuild.
+    - cron: '47 6 * * *'
+  workflow_dispatch:
+
+concurrency: r2-collect
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Collect deltas and update R2 shards
+        run: python3 ingest/src/r2-collect.py
+        env:
+          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
