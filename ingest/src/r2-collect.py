@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
-"""Daily full-catalog JLCPCB collector targeting Cloudflare R2 (S3-compatible).
+"""Hybrid full-catalog JLCPCB collector targeting Cloudflare R2 (S3-compatible).
 
-Downloads CDFER's daily in-stock SQLite dump (~1 GB, updated 06:00 UTC), diffs
-against the previous state snapshot stored in R2, appends compact delta entries
-only for parts whose price or stock changed, and updates only the touched shards
-out of 1,024 deterministic buckets (`lcsc_int % 1024`).
+Fetches live in-stock parts directly from JLCPCB's public parts-search API
+(no partner credentials required, no stale third-party SQLite dumps):
 
-Uses only the Python standard library + the `aws` CLI for S3/R2 uploads.
+  - Daily tier (~25k parts): Basic + Preferred Extended, plus all in-stock
+    Embedded Processors & Controllers (MCUs), Memory (Flash/EEPROM),
+    IoT/Communication Modules (WiFi/BLE), RF & Wireless, and Signal Isolation.
+  - Weekly rolling tier (~105k parts/day): All remaining ~600+ in-stock
+    subcategories balanced into 7 equal day-of-week buckets, so every in-stock
+    part across the ~757k catalog is refreshed at least once every 7 days.
+
+Diffs against `state/latest.csv.gz` in R2, appends `[date, price, stock]` only
+when price or stock changed, and syncs only modified shards out of 1,024
+deterministic buckets (`lcsc_int % 1024`).
 
 Environment variables (required unless --dry-run):
   R2_ENDPOINT_URL        https://<account-id>.r2.cloudflarestorage.com
@@ -15,47 +22,201 @@ Environment variables (required unless --dry-run):
   AWS_SECRET_ACCESS_KEY  R2 API token secret access key
 
 Usage:
-  python3 ingest/src/r2-collect.py                          # download + diff + upload to R2
-  python3 ingest/src/r2-collect.py --dry-run --db path.db   # local test, no R2 calls
+  python3 ingest/src/r2-collect.py                    # daily + today's 1/7th weekly bucket
+  python3 ingest/src/r2-collect.py --daily-only       # daily tier only (~2-3 min)
+  python3 ingest/src/r2-collect.py --dry-run --daily-only --out-dir /tmp/r2-test
 """
 
 import argparse
 import csv
 import gzip
-import io
 import json
 import os
-import shutil
-import sqlite3
+import random
 import subprocess
-import sys
 import tempfile
+import threading
+import time
+import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-DB_URL = "https://cdfer.github.io/jlcpcb-parts-database/jlcpcb-components.sqlite3"
+API_URL = (
+    "https://jlcpcb.com/api/overseas-pcb-order/v1/"
+    "shoppingCart/smtGood/selectSmtComponentList/v2"
+)
+HEADERS = {
+    "accept": "application/json, text/plain, */*",
+    "content-type": "application/json",
+    "origin": "https://jlcpcb.com",
+    "referer": "https://jlcpcb.com/parts/basic_parts",
+    "secretkey": "64656661756c744b65794964",
+    "user-agent": (
+        "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/150.0.0.0 Mobile Safari/537.36"
+    ),
+}
+
+BASE_QUERY = {
+    "searchType": 2,
+    "keyword": None,
+    "componentLibraryType": None,
+    "presaleType": "",
+    "preferredComponentFlag": False,
+    "stockFlag": True,
+    "stockSort": None,
+    "firstSortName": None,
+    "secondSortName": None,
+    "componentBrand": None,
+    "componentSpecification": None,
+    "componentAttributes": [],
+    "searchSource": "search",
+    "sortMode": "STOCK_SORT",
+    "sortAsc": False,
+}
+
+# Top-level categories crawled every single day (~25k in-stock parts total).
+DAILY_TOP_CATEGORIES = {
+    "Embedded Processors & Controllers",
+    "Memory",
+    "IoT/Communication Modules",
+    "RF and Wireless",
+    "Signal Isolation Devices",
+}
+
 SHARD_COUNT = 1024
-USER_AGENT = "jlc-tracker-r2-collect/1.0"
+PAGE_SIZE = 100
+MAX_PAGES_PER_QUERY = 1000  # JLCPCB website API pagination cap (100k parts/query)
 
 
 def log(msg: str) -> None:
     print(f"[r2-collect] {msg}", flush=True)
 
 
-def download_db(dest: Path) -> dict[str, str]:
-    log(f"downloading {DB_URL} -> {dest}")
-    req = urllib.request.Request(DB_URL, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=300) as resp, open(dest, "wb") as out:
-        shutil.copyfileobj(resp, out, length=1024 * 1024)
-        meta = {
-            "lastModified": resp.headers.get("Last-Modified", ""),
-            "etag": resp.headers.get("ETag", ""),
-        }
-    size_mb = dest.stat().st_size / (1024 * 1024)
-    log(f"downloaded {size_mb:.1f} MiB (Last-Modified: {meta['lastModified'] or 'unknown'})")
-    return meta
+def fetch_page(query: dict, page: int, page_size: int = PAGE_SIZE, retries: int = 5) -> dict:
+    payload = json.dumps({**query, "currentPage": page, "pageSize": page_size}).encode("utf-8")
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(API_URL, data=payload, headers=HEADERS, method="POST")
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = json.loads(resp.read())
+            if body.get("code") != 200 or not (body.get("data") or {}).get("componentPageInfo"):
+                raise RuntimeError(f"unexpected response code {body.get('code')}: {body.get('message', '')}")
+            return body
+        except urllib.error.HTTPError as err:
+            fatal = err.code < 500 and err.code != 429
+            if fatal or attempt >= retries:
+                raise
+            delay = min(60.0, 2.5 * (2 ** (attempt - 1))) * (0.5 + random.random())
+            log(f"WARN page {page}: HTTP {err.code}; retry {attempt}/{retries - 1} in {delay:.1f}s")
+            time.sleep(delay)
+        except Exception as err:
+            if attempt >= retries:
+                raise
+            delay = min(60.0, 2.5 * (2 ** (attempt - 1))) * (0.5 + random.random())
+            log(f"WARN page {page}: {err}; retry {attempt}/{retries - 1} in {delay:.1f}s")
+            time.sleep(delay)
+    raise RuntimeError("unreachable")
+
+
+def fetch_category_tree() -> list[tuple[str, str, int]]:
+    """Returns live [(top_name, sub_name, in_stock_count), ...] from JLCPCB."""
+    resp = fetch_page({**BASE_QUERY, "searchType": 1}, page=1, page_size=1)
+    groups = (resp.get("data") or {}).get("sortAndCountVoList") or []
+    result: list[tuple[str, str, int]] = []
+    for g in groups:
+        top = g.get("sortName") or ""
+        children = g.get("childSortList") or []
+        if children:
+            for c in children:
+                sub = c.get("sortName") or ""
+                cnt = int(c.get("componentCount") or 0)
+                if sub and cnt > 0:
+                    result.append((top, sub, cnt))
+        else:
+            cnt = int(g.get("componentCount") or 0)
+            if top and cnt > 0:
+                result.append((top, "", cnt))
+    return result
+
+
+def balance_into_buckets(items: list[tuple[str, str, int]], n_buckets: int = 7) -> list[list[tuple[str, str, int]]]:
+    """Deterministic greedy load-balancing of subcategories into 7 day buckets."""
+    # Sort descending by count (tie-break by name for determinism across days).
+    ordered = sorted(items, key=lambda x: (-x[2], x[0], x[1]))
+    buckets: list[list[tuple[str, str, int]]] = [[] for _ in range(n_buckets)]
+    loads = [0] * n_buckets
+    for item in ordered:
+        idx = min(range(n_buckets), key=lambda i: loads[i])
+        buckets[idx].append(item)
+        loads[idx] += item[2]
+    return buckets
+
+
+def extract_tiers(item: dict) -> list[list]:
+    tiers: list[list] = []
+    for t in item.get("componentPrices") or []:
+        qty = t.get("startNumber")
+        price = t.get("productPrice")
+        if qty is None or price is None:
+            continue
+        try:
+            tiers.append([int(qty), float(price)])
+        except (ValueError, TypeError):
+            continue
+    tiers.sort(key=lambda pair: pair[0])
+    return tiers
+
+
+def parse_lcsc_int(code: str | None) -> int | None:
+    if not code:
+        return None
+    s = code.strip().upper()
+    if len(s) < 2 or s[0] != "C" or not s[1:].isdigit():
+        return None
+    return int(s[1:])
+
+
+def fetch_query_all(
+    query: dict,
+    *,
+    workers: int,
+    delay_s: float,
+    max_pages: int = MAX_PAGES_PER_QUERY,
+    label: str = "",
+) -> list[dict]:
+    first = fetch_page(query, page=1, page_size=PAGE_SIZE)
+    info = first["data"]["componentPageInfo"]
+    items = list(info.get("list") or [])
+    total_pages = min(int(info.get("pages") or 1), max_pages)
+    if total_pages <= 1:
+        return items
+
+    lock = threading.Lock()
+    failed_pages: list[int] = []
+
+    def worker(p: int) -> list[dict]:
+        if delay_s > 0:
+            time.sleep(delay_s * (0.7 + 0.6 * random.random()))
+        try:
+            resp = fetch_page(query, page=p, page_size=PAGE_SIZE)
+            return list(resp["data"]["componentPageInfo"].get("list") or [])
+        except Exception as err:
+            with lock:
+                failed_pages.append(p)
+            log(f"WARN [{label}] skipping page {p}/{total_pages}: {err}")
+            return []
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(worker, p) for p in range(2, total_pages + 1)]
+        for fut in as_completed(futures):
+            items.extend(fut.result())
+
+    if failed_pages:
+        log(f"WARN [{label}] {len(failed_pages)}/{total_pages} pages failed")
+    return items
 
 
 def s3_cmd_base(endpoint_url: str) -> list[str]:
@@ -116,7 +277,6 @@ def s3_sync_down(endpoint_url: str, bucket: str, prefix: str, dest: Path) -> Non
 def s3_sync_shards_up(endpoint_url: str, bucket: str, src: Path, only_names: list[str]) -> None:
     if not only_names:
         return
-    # Upload only the modified shard files in parallel using aws s3 sync.
     cmd = s3_cmd_base(endpoint_url) + [
         "sync",
         str(src),
@@ -138,53 +298,12 @@ def s3_sync_shards_up(endpoint_url: str, bucket: str, src: Path, only_names: lis
         raise RuntimeError(f"failed to sync shards up: {(res.stderr or res.stdout).strip()}")
 
 
-def parse_tiers(raw_price: str | None) -> list[list]:
-    """Parses jlcparts JSON price column into sorted [[qty, price], ...]."""
-    if not raw_price:
-        return []
-    try:
-        items = json.loads(raw_price)
-    except (ValueError, TypeError):
-        return []
-    tiers: list[list] = []
-    if isinstance(items, list):
-        for t in items:
-            if not isinstance(t, dict):
-                continue
-            qty = t.get("qFrom")
-            if qty is None:
-                qty = t.get("startNumber")
-            price = t.get("price")
-            if price is None:
-                price = t.get("productPrice")
-            if qty is None or price is None:
-                continue
-            try:
-                tiers.append([int(qty), float(price)])
-            except (ValueError, TypeError):
-                continue
-    tiers.sort(key=lambda pair: pair[0])
-    return tiers
-
-
-def extract_description(desc: str | None, extra_raw: str | None) -> str:
-    if isinstance(extra_raw, str) and extra_raw:
-        try:
-            extra = json.loads(extra_raw)
-            if isinstance(extra, dict) and isinstance(extra.get("description"), str) and extra["description"]:
-                return extra["description"]
-        except (ValueError, TypeError):
-            pass
-    return desc if isinstance(desc, str) else ""
-
-
 def load_prev_state(state_path: Path) -> dict[int, tuple[float | None, int]]:
     if not state_path.exists():
         return {}
     state: dict[int, tuple[float | None, int]] = {}
     with gzip.open(state_path, "rt", encoding="utf-8", newline="") as f:
-        reader = csv.reader(f)
-        for row in reader:
+        for row in csv.reader(f):
             if len(row) < 3:
                 continue
             lcsc = int(row[0])
@@ -216,21 +335,17 @@ def write_shard(path: Path, data: dict) -> None:
         f.write(raw)
 
 
-def date_from_last_modified(last_modified: str) -> str | None:
-    if not last_modified:
-        return None
-    try:
-        return parsedate_to_datetime(last_modified).astimezone(timezone.utc).strftime("%Y-%m-%d")
-    except (ValueError, TypeError):
-        return None
-
-
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Collect full JLCPCB in-stock catalog deltas into R2.")
-    parser.add_argument("--date", help="Snapshot date YYYY-MM-DD (default: upstream Last-Modified UTC date, or today UTC)")
-    parser.add_argument("--db", type=Path, help="Use an existing jlcpcb-components.sqlite3 instead of downloading")
+    now = datetime.now(timezone.utc)
+    parser = argparse.ArgumentParser(description="Hybrid direct JLCPCB -> R2 collector.")
+    parser.add_argument("--date", default=now.strftime("%Y-%m-%d"), help="Snapshot date YYYY-MM-DD (UTC)")
+    parser.add_argument("--day", type=int, default=now.weekday(), help="Day-of-week bucket 0..6 (default: today UTC)")
+    parser.add_argument("--daily-only", action="store_true", help="Only crawl the daily tier (~25k parts)")
+    parser.add_argument("--workers", type=int, default=4, help="Concurrent page requests (default: 4)")
+    parser.add_argument("--delay-ms", type=int, default=120, help="Per-request delay in ms (default: 120)")
+    parser.add_argument("--max-pages", type=int, default=MAX_PAGES_PER_QUERY, help="Max pages per subcategory query")
     parser.add_argument("--out-dir", type=Path, help="Local working/output directory (default: temp dir)")
-    parser.add_argument("--dry-run", action="store_true", help="Do not read from or upload to R2")
+    parser.add_argument("--dry-run", action="store_true", help="Skip R2 reads/uploads and write locally")
     args = parser.parse_args()
 
     endpoint_url = os.environ.get("R2_ENDPOINT_URL", "").strip()
@@ -239,38 +354,75 @@ def main() -> int:
         log("R2_ENDPOINT_URL or R2_BUCKET not configured; skipping run.")
         return 0
 
+    day_bucket = args.day % 7
+    delay_s = args.delay_ms / 1000.0
+    t_start = time.monotonic()
+
+    log(f"starting hybrid collect for {args.date} (day bucket {day_bucket}/6, daily_only={args.daily_only})")
+    tree = fetch_category_tree()
+    daily_cats = [x for x in tree if x[0] in DAILY_TOP_CATEGORIES]
+    weekly_all = [x for x in tree if x[0] not in DAILY_TOP_CATEGORIES]
+    weekly_buckets = balance_into_buckets(weekly_all, 7)
+    weekly_today = [] if args.daily_only else weekly_buckets[day_bucket]
+
+    log(
+        f"live tree: {len(tree)} subcategories "
+        f"(daily: {len(daily_cats)} cats / ~{sum(x[2] for x in daily_cats):,} parts; "
+        f"weekly bucket {day_bucket}: {len(weekly_today)} cats / ~{sum(x[2] for x in weekly_today):,} parts)"
+    )
+
+    # Deduplicated parts fetched in this run: lcsc_int -> raw item
+    fetched: dict[int, dict] = {}
+
+    def ingest_items(raw_items: list[dict]) -> int:
+        added = 0
+        for item in raw_items:
+            lcsc = parse_lcsc_int(item.get("componentCode"))
+            if lcsc is not None and lcsc not in fetched:
+                fetched[lcsc] = item
+                added += 1
+        return added
+
+    # 1. Basic + preferred extended (always daily)
+    basic_query = {
+        **BASE_QUERY,
+        "componentLibraryType": "base",
+        "preferredComponentFlag": True,
+        "stockFlag": None,
+        "sortMode": None,
+        "sortAsc": None,
+    }
+    basic_items = fetch_query_all(
+        basic_query, workers=args.workers, delay_s=delay_s, max_pages=args.max_pages, label="basic+preferred"
+    )
+    log(f"fetched basic+preferred: {ingest_items(basic_items):,} parts")
+
+    # 2. Daily high-interest categories + today's 1/7th weekly rolling bucket
+    targets = daily_cats + weekly_today
+    for idx, (top, sub, expected) in enumerate(targets, 1):
+        query = {
+            **BASE_QUERY,
+            "firstSortName": top if not sub else None,
+            "secondSortName": sub or None,
+        }
+        label = sub or top
+        items = fetch_query_all(
+            query, workers=args.workers, delay_s=delay_s, max_pages=args.max_pages, label=label
+        )
+        added = ingest_items(items)
+        if idx % 15 == 0 or idx == len(targets) or expected >= 5000:
+            log(f"[{idx}/{len(targets)}] {label}: +{added:,} (expected ~{expected:,}; total {len(fetched):,})")
+
+    elapsed = time.monotonic() - t_start
+    log(f"crawl complete: {len(fetched):,} unique parts in {elapsed:.1f}s")
+    if len(fetched) < 500:
+        raise RuntimeError(f"suspiciously few parts fetched ({len(fetched)}); aborting before writing")
+
     tmp_ctx = tempfile.TemporaryDirectory(prefix="jlc-r2-") if args.out_dir is None else None
     workdir = args.out_dir if args.out_dir is not None else Path(tmp_ctx.name)
     workdir.mkdir(parents=True, exist_ok=True)
 
     try:
-        db_path = args.db if args.db is not None else workdir / "jlcpcb-components.sqlite3"
-        source_meta = {"lastModified": "", "etag": ""}
-        if args.db is None:
-            source_meta = download_db(db_path)
-
-        # Always stamp entries with the actual upstream build date so a stale
-        # dump is never recorded under the wrong day.
-        snapshot_date = args.date or date_from_last_modified(source_meta["lastModified"]) or datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        log(f"snapshot date: {snapshot_date}")
-
-        status_path = workdir / "meta" / "status.json"
-        status_path.parent.mkdir(parents=True, exist_ok=True)
-        prev_status: dict = {}
-        if not args.dry_run and s3_download_if_exists(endpoint_url, bucket, "meta/status.json", status_path):
-            try:
-                prev_status = json.loads(status_path.read_text(encoding="utf-8"))
-            except (ValueError, OSError):
-                prev_status = {}
-        if (
-            prev_status
-            and source_meta["lastModified"]
-            and prev_status.get("sourceLastModified") == source_meta["lastModified"]
-            and (not source_meta["etag"] or prev_status.get("sourceEtag") == source_meta["etag"])
-        ):
-            log(f"upstream unchanged (Last-Modified: {source_meta['lastModified']}); skipping run.")
-            return 0
-
         state_path = workdir / "state" / "latest.csv.gz"
         state_path.parent.mkdir(parents=True, exist_ok=True)
         if not args.dry_run:
@@ -279,47 +431,15 @@ def main() -> int:
         prev_state = load_prev_state(state_path)
         log(f"loaded {len(prev_state):,} previous state rows")
 
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        cur.execute("PRAGMA table_info(jlc_components)")
-        cols = {row["name"] for row in cur.fetchall()}
-
-        def col_or_null(name: str) -> str:
-            return name if name in cols else f"NULL AS {name}"
-
-        select_sql = f"""
-            SELECT
-                lcsc,
-                {col_or_null('mfr')},
-                {col_or_null('manufacturer')},
-                {col_or_null('category')},
-                {col_or_null('subcategory')},
-                {col_or_null('package')},
-                {col_or_null('library_type')},
-                {col_or_null('basic')},
-                {col_or_null('preferred')},
-                {col_or_null('description')},
-                {col_or_null('extra')},
-                {col_or_null('datasheet')},
-                {col_or_null('price')},
-                stock
-            FROM jlc_components
-            WHERE stock >= 5
-        """
-
-        cur.execute(select_sql)
-        new_state: dict[int, tuple[float | None, int]] = {}
+        # Preserve state for parts in the other 6/7 weekly buckets not scanned today.
+        new_state = dict(prev_state)
         changed_by_shard: dict[int, list[dict]] = {}
         deltas: list[tuple[int, float | None, int]] = []
-        total_parts = 0
 
-        for row in cur:
-            lcsc = int(row["lcsc"])
-            stock = int(row["stock"] or 0)
-            tiers = parse_tiers(row["price"])
+        for lcsc, item in fetched.items():
+            stock = int(item.get("stockCount") or 0)
+            tiers = extract_tiers(item)
             unit_price = tiers[0][1] if tiers else None
-            total_parts += 1
             new_state[lcsc] = (unit_price, stock)
 
             prev = prev_state.get(lcsc)
@@ -331,50 +451,36 @@ def main() -> int:
             changed_by_shard.setdefault(shard_id, []).append(
                 {
                     "code": f"C{lcsc}",
-                    "m": row["mfr"] or "",
-                    "b": row["manufacturer"] or "",
-                    "c": row["category"] or "",
-                    "sc": row["subcategory"] or "",
-                    "p": row["package"] or "",
-                    "l": "base" if row["library_type"] == "base" or (row["basic"] or 0) > 0 else "expand",
-                    "pr": 1 if (row["preferred"] or 0) > 0 else 0,
-                    "d": extract_description(row["description"], row["extra"]),
-                    "ds": row["datasheet"] or "",
+                    "m": item.get("componentModelEn") or "",
+                    "b": item.get("componentBrandEn") or "",
+                    "c": item.get("secondSortName") or "",
+                    "sc": item.get("firstSortName") or "",
+                    "p": item.get("componentSpecificationEn") or "",
+                    "l": item.get("componentLibraryType") or "expand",
+                    "pr": 1 if item.get("preferredComponentFlag") else 0,
+                    "d": item.get("describe") or "",
+                    "ds": item.get("dataManualUrl") or "",
                     "t": tiers,
                     "price": unit_price,
                     "stock": stock,
                 }
             )
-        conn.close()
 
-        log(
-            f"scanned {total_parts:,} in-stock parts: "
-            f"{len(deltas):,} changed across {len(changed_by_shard):,} shards"
-        )
+        log(f"diff: {len(deltas):,} changed out of {len(fetched):,} scanned across {len(changed_by_shard):,} shards")
 
-        # If upstream served a stale file and nothing changed at all, skip
-        # writing an empty delta or bumping shard/status timestamps.
-        if prev_state and len(deltas) == 0:
-            log(
-                f"WARNING: 0 parts changed vs previous state (upstream Last-Modified: "
-                f"{source_meta['lastModified'] or 'unknown'}); skipping upload to avoid recording a stale snapshot."
-            )
-            return 0
-
-        # Write compact daily delta file
-        delta_path = workdir / "deltas" / f"{snapshot_date}.csv.gz"
+        delta_path = workdir / "deltas" / f"{args.date}.csv.gz"
         delta_path.parent.mkdir(parents=True, exist_ok=True)
         with gzip.open(delta_path, "wt", encoding="utf-8", newline="") as f:
             writer = csv.writer(f)
             for lcsc, price, stock in deltas:
                 writer.writerow([lcsc, "" if price is None else price, stock])
 
-        # Write updated shards (only touched ones)
         shards_dir = workdir / "shards"
         shards_dir.mkdir(parents=True, exist_ok=True)
         if not args.dry_run and changed_by_shard:
             log("syncing existing shards from R2...")
             s3_sync_down(endpoint_url, bucket, "shards/", shards_dir)
+
         updated_shard_names: list[str] = []
         for shard_id, items in sorted(changed_by_shard.items()):
             name = f"{shard_id:04d}.json.gz"
@@ -383,7 +489,7 @@ def main() -> int:
             for item in items:
                 code = item["code"]
                 entry = shard.get(code)
-                point = [snapshot_date, item["price"], item["stock"]]
+                point = [args.date, item["price"], item["stock"]]
                 if entry is None:
                     shard[code] = {
                         "m": item["m"],
@@ -410,28 +516,29 @@ def main() -> int:
                     entry["ds"] = item["ds"]
                     entry["t"] = item["t"]
                     hist = entry.setdefault("h", [])
-                    if hist and hist[-1][0] == snapshot_date:
+                    if hist and hist[-1][0] == args.date:
                         hist[-1] = point
                     else:
                         hist.append(point)
             write_shard(shard_path, shard)
             updated_shard_names.append(name)
 
-        # Write updated state snapshot
         save_state(state_path, new_state)
 
-        # Write status metadata
         status = {
-            "date": snapshot_date,
+            "date": args.date,
             "updatedAt": datetime.now(timezone.utc).isoformat(),
-            "source": DB_URL,
-            "sourceLastModified": source_meta["lastModified"],
-            "sourceEtag": source_meta["etag"],
-            "totalParts": total_parts,
+            "mode": "daily-only" if args.daily_only else "hybrid",
+            "dayBucket": day_bucket,
+            "scannedParts": len(fetched),
+            "trackedParts": len(new_state),
             "changedParts": len(deltas),
             "updatedShards": len(updated_shard_names),
             "shardCount": SHARD_COUNT,
+            "crawlSeconds": round(elapsed, 1),
         }
+        status_path = workdir / "meta" / "status.json"
+        status_path.parent.mkdir(parents=True, exist_ok=True)
         status_path.write_text(json.dumps(status, indent=2) + "\n", encoding="utf-8")
 
         if args.dry_run:
@@ -439,12 +546,11 @@ def main() -> int:
             log(f"status: {json.dumps(status)}")
             return 0
 
-        # Upload updated shards, delta, state, and status to R2
         s3_sync_shards_up(endpoint_url, bucket, shards_dir, updated_shard_names)
         s3_upload(
             endpoint_url,
             bucket,
-            f"deltas/{snapshot_date}.csv.gz",
+            f"deltas/{args.date}.csv.gz",
             delta_path,
             content_type="text/csv",
             content_encoding="gzip",
@@ -467,7 +573,7 @@ def main() -> int:
             content_type="application/json",
             cache_control="public, max-age=300",
         )
-        log(f"uploaded {len(updated_shard_names)} shards + delta + state + status for {snapshot_date}")
+        log(f"uploaded {len(updated_shard_names)} shards + delta + state + status for {args.date}")
         return 0
     finally:
         if tmp_ctx is not None:

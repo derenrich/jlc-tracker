@@ -1,10 +1,15 @@
-name: r2 full-catalog collect
+name: r2 hybrid catalog collect
 
 on:
   schedule:
-    # 06:47 UTC daily — 47 minutes after CDFER's 06:00 UTC sqlite rebuild.
-    - cron: '47 6 * * *'
+    # 03:17 UTC daily — crawls daily tier (~25k parts) + 1/7th weekly bucket (~105k parts).
+    - cron: '17 3 * * *'
   workflow_dispatch:
+    inputs:
+      daily_only:
+        description: 'Only crawl the daily tier (~25k parts, ~2-3 min)'
+        type: boolean
+        default: false
 
 concurrency: r2-collect
 
@@ -18,8 +23,13 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Collect deltas and update R2 shards
-        run: python3 ingest/src/r2-collect.py
+      - name: Collect live JLCPCB deltas and update R2 shards
+        run: |
+          if [ "${{ inputs.daily_only }}" = "true" ]; then
+            python3 ingest/src/r2-collect.py --daily-only
+          else
+            python3 ingest/src/r2-collect.py
+          fi
         env:
           R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
