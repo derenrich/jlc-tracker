@@ -95,9 +95,54 @@ def log(msg: str) -> None:
     print(f"[r2-collect] {msg}", flush=True)
 
 
-def fetch_page(query: dict, page: int, page_size: int = PAGE_SIZE, retries: int = 5) -> dict:
+class RateLimiter:
+    """Thread-safe global pacing + shared 429 cooldown across all workers."""
+
+    def __init__(self, min_interval_s: float) -> None:
+        self._min_interval_s = min_interval_s
+        self._lock = threading.Lock()
+        self._next_allowed = 0.0
+
+    def acquire(self) -> None:
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                wait = self._next_allowed - now
+                if wait <= 0:
+                    self._next_allowed = now + self._min_interval_s
+                    return
+            time.sleep(wait)
+
+    def penalize(self, delay_s: float) -> None:
+        with self._lock:
+            target = time.monotonic() + delay_s
+            if target > self._next_allowed:
+                self._next_allowed = target
+
+
+def retry_after_seconds(err: urllib.error.HTTPError) -> float | None:
+    if not err.headers:
+        return None
+    val = err.headers.get("Retry-After")
+    if not val:
+        return None
+    try:
+        return max(0.0, float(val.strip()))
+    except ValueError:
+        return None
+
+
+def fetch_page(
+    query: dict,
+    page: int,
+    page_size: int = PAGE_SIZE,
+    retries: int = 7,
+    limiter: RateLimiter | None = None,
+) -> dict:
     payload = json.dumps({**query, "currentPage": page, "pageSize": page_size}).encode("utf-8")
     for attempt in range(1, retries + 1):
+        if limiter is not None:
+            limiter.acquire()
         try:
             req = urllib.request.Request(API_URL, data=payload, headers=HEADERS, method="POST")
             with urllib.request.urlopen(req, timeout=30) as resp:
@@ -109,21 +154,25 @@ def fetch_page(query: dict, page: int, page_size: int = PAGE_SIZE, retries: int 
             fatal = err.code < 500 and err.code != 429
             if fatal or attempt >= retries:
                 raise
-            delay = min(60.0, 2.5 * (2 ** (attempt - 1))) * (0.5 + random.random())
+            ra = retry_after_seconds(err)
+            base = ra if ra is not None else min(60.0, 3.0 * (2 ** (attempt - 1)))
+            delay = base * (0.75 + 0.5 * random.random())
+            if limiter is not None and err.code == 429:
+                limiter.penalize(delay)
             log(f"WARN page {page}: HTTP {err.code}; retry {attempt}/{retries - 1} in {delay:.1f}s")
             time.sleep(delay)
         except Exception as err:
             if attempt >= retries:
                 raise
-            delay = min(60.0, 2.5 * (2 ** (attempt - 1))) * (0.5 + random.random())
+            delay = min(60.0, 3.0 * (2 ** (attempt - 1))) * (0.75 + 0.5 * random.random())
             log(f"WARN page {page}: {err}; retry {attempt}/{retries - 1} in {delay:.1f}s")
             time.sleep(delay)
     raise RuntimeError("unreachable")
 
 
-def fetch_category_tree() -> list[tuple[str, str, int]]:
+def fetch_category_tree(limiter: RateLimiter | None = None) -> list[tuple[str, str, int]]:
     """Returns live [(top_name, sub_name, in_stock_count), ...] from JLCPCB."""
-    resp = fetch_page({**BASE_QUERY, "searchType": 1}, page=1, page_size=1)
+    resp = fetch_page({**BASE_QUERY, "searchType": 1}, page=1, page_size=1, limiter=limiter)
     groups = (resp.get("data") or {}).get("sortAndCountVoList") or []
     result: list[tuple[str, str, int]] = []
     for g in groups:
@@ -183,11 +232,11 @@ def fetch_query_all(
     query: dict,
     *,
     workers: int,
-    delay_s: float,
+    limiter: RateLimiter,
     max_pages: int = MAX_PAGES_PER_QUERY,
     label: str = "",
 ) -> list[dict]:
-    first = fetch_page(query, page=1, page_size=PAGE_SIZE)
+    first = fetch_page(query, page=1, page_size=PAGE_SIZE, limiter=limiter)
     info = first["data"]["componentPageInfo"]
     items = list(info.get("list") or [])
     total_pages = min(int(info.get("pages") or 1), max_pages)
@@ -198,10 +247,8 @@ def fetch_query_all(
     failed_pages: list[int] = []
 
     def worker(p: int) -> list[dict]:
-        if delay_s > 0:
-            time.sleep(delay_s * (0.7 + 0.6 * random.random()))
         try:
-            resp = fetch_page(query, page=p, page_size=PAGE_SIZE)
+            resp = fetch_page(query, page=p, page_size=PAGE_SIZE, limiter=limiter)
             return list(resp["data"]["componentPageInfo"].get("list") or [])
         except Exception as err:
             with lock:
@@ -341,8 +388,8 @@ def main() -> int:
     parser.add_argument("--date", default=now.strftime("%Y-%m-%d"), help="Snapshot date YYYY-MM-DD (UTC)")
     parser.add_argument("--day", type=int, default=now.weekday(), help="Day-of-week bucket 0..6 (default: today UTC)")
     parser.add_argument("--daily-only", action="store_true", help="Only crawl the daily tier (~25k parts)")
-    parser.add_argument("--workers", type=int, default=4, help="Concurrent page requests (default: 4)")
-    parser.add_argument("--delay-ms", type=int, default=120, help="Per-request delay in ms (default: 120)")
+    parser.add_argument("--workers", type=int, default=2, help="Concurrent page requests (default: 2)")
+    parser.add_argument("--delay-ms", type=int, default=450, help="Global minimum ms between requests (default: 450)")
     parser.add_argument("--max-pages", type=int, default=MAX_PAGES_PER_QUERY, help="Max pages per subcategory query")
     parser.add_argument("--out-dir", type=Path, help="Local working/output directory (default: temp dir)")
     parser.add_argument("--dry-run", action="store_true", help="Skip R2 reads/uploads and write locally")
@@ -355,11 +402,11 @@ def main() -> int:
         return 0
 
     day_bucket = args.day % 7
-    delay_s = args.delay_ms / 1000.0
+    limiter = RateLimiter(args.delay_ms / 1000.0)
     t_start = time.monotonic()
 
     log(f"starting hybrid collect for {args.date} (day bucket {day_bucket}/6, daily_only={args.daily_only})")
-    tree = fetch_category_tree()
+    tree = fetch_category_tree(limiter=limiter)
     daily_cats = [x for x in tree if x[0] in DAILY_TOP_CATEGORIES]
     weekly_all = [x for x in tree if x[0] not in DAILY_TOP_CATEGORIES]
     weekly_buckets = balance_into_buckets(weekly_all, 7)
@@ -393,7 +440,7 @@ def main() -> int:
         "sortAsc": None,
     }
     basic_items = fetch_query_all(
-        basic_query, workers=args.workers, delay_s=delay_s, max_pages=args.max_pages, label="basic+preferred"
+        basic_query, workers=args.workers, limiter=limiter, max_pages=args.max_pages, label="basic+preferred"
     )
     log(f"fetched basic+preferred: {ingest_items(basic_items):,} parts")
 
@@ -407,7 +454,7 @@ def main() -> int:
         }
         label = sub or top
         items = fetch_query_all(
-            query, workers=args.workers, delay_s=delay_s, max_pages=args.max_pages, label=label
+            query, workers=args.workers, limiter=limiter, max_pages=args.max_pages, label=label
         )
         added = ingest_items(items)
         if idx % 15 == 0 or idx == len(targets) or expected >= 5000:
